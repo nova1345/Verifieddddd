@@ -1,0 +1,51 @@
+name: Verified Wave Watcher
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # restarts the watcher if no run is active
+  workflow_dispatch:
+    inputs:
+      test_ping:
+        description: "Send one test message to Discord (no @everyone) and stop"
+        type: boolean
+        default: false
+
+# Only one watcher at a time; a new trigger waits for the current run to finish.
+concurrency:
+  group: verified-wave-watcher
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Watch Roblox verified badges
+        id: watch
+        env:
+          USERNAMES: "BuiltOnProfit,Bubushniki,TheRealWinston67"
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          TEST_PING: ${{ inputs.test_ping }}
+        run: |
+          set +e
+          python3 watch.py
+          code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -ne 0 ] && [ "$code" -ne 10 ]; then exit "$code"; fi
+
+      - name: Wave detected, turn watcher off
+        if: steps.watch.outputs.code == '10'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow disable watch.yml -R "$GITHUB_REPOSITORY" || true
+          for s in queued pending waiting; do
+            gh run list -R "$GITHUB_REPOSITORY" --workflow watch.yml --status "$s" \
+              --json databaseId -q '.[].databaseId' | xargs -r -n1 gh run cancel -R "$GITHUB_REPOSITORY" || true
+          done

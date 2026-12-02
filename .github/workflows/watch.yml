@@ -2,7 +2,7 @@ name: Verified Wave Watcher
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "*/15 * * * *"   # backup: restarts the watcher if no run is active
   workflow_dispatch:
     inputs:
       test_ping:
@@ -10,13 +10,14 @@ on:
         type: boolean
         default: false
 
+# Only one watcher at a time; a new trigger waits for the current run to finish.
 concurrency:
   group: verified-wave-watcher
   cancel-in-progress: false
 
 permissions:
   actions: write
-  contents: read
+  contents: write
 
 jobs:
   watch:
@@ -28,7 +29,7 @@ jobs:
       - name: Watch Roblox verified badges
         id: watch
         env:
-          USERNAMES: "BuiltOnProfit,Bubushniki,TheRealWinston67"
+          USERNAMES: "BuiltOnProfit,TheRealWinston67,officialcleats,silverjuu"
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           TEST_PING: ${{ inputs.test_ping }}
         run: |
@@ -38,7 +39,13 @@ jobs:
           echo "code=$code" >> "$GITHUB_OUTPUT"
           if [ "$code" -ne 0 ] && [ "$code" -ne 10 ]; then exit "$code"; fi
 
-      - name: Wave detected, turn watcher off
+      - name: Start next run right away
+        if: (success() || failure()) && steps.watch.outputs.code != '10' && inputs.test_ping != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run watch.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" || true
+
+      - name: Everyone verified, turn watcher off
         if: steps.watch.outputs.code == '10'
         env:
           GH_TOKEN: ${{ github.token }}

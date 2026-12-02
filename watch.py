@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 USERNAMES = [u.strip() for u in os.environ.get("USERNAMES", "").split(",") if u.strip()]
@@ -60,6 +61,35 @@ def fetch_status():
     return {u["name"]: bool(u.get("hasVerifiedBadge")) for u in data.get("data", [])}
 
 
+def name_status(name):
+    """Early warning: Roblox blocks a soon-to-be-verified user's name as a
+    display name (~1h before the badge). Returns available/blocked/unknown."""
+    url = ("https://users.roblox.com/v1/display-names/validate?displayName="
+           + urllib.parse.quote(name) + "&birthdate=2000-01-01")
+    req = urllib.request.Request(url, headers={"User-Agent": "verified-wave-watcher"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return "available" if r.status == 200 else "unknown"
+    except urllib.error.HTTPError as e:
+        if e.code == 400:
+            try:
+                errs = json.loads(e.read()).get("errors", [])
+                if any(err.get("code") == 9 for err in errs):
+                    return "blocked"
+            except Exception:
+                pass
+        return "unknown"
+    except Exception:
+        return "unknown"
+
+
+def spam(msg):
+    log(msg)
+    for i in range(1, PINGS + 1):
+        discord(f"@everyone {msg} ({i}/{PINGS})", True)
+        time.sleep(1.2)  # stay under Discord webhook rate limit
+
+
 def discord(content, ping_everyone):
     if not WEBHOOK:
         log("No DISCORD_WEBHOOK set, skipping Discord message")
@@ -82,20 +112,22 @@ def discord(content, ping_everyone):
     return False
 
 
-def load_alerted():
+def load_state():
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
-            return {n.lower() for n in json.load(f).get("alerted", [])}
+            d = json.load(f)
+        return ({n.lower() for n in d.get("alerted", [])},
+                {n.lower() for n in d.get("early_alerted", [])})
     except FileNotFoundError:
-        return set()
+        return set(), set()
     except Exception as e:
         log(f"state file unreadable ({e}), starting empty")
-        return set()
+        return set(), set()
 
 
-def save_alerted(alerted):
+def save_state(alerted, early):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump({"alerted": sorted(alerted)}, f, indent=2)
+        json.dump({"alerted": sorted(alerted), "early_alerted": sorted(early)}, f, indent=2)
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return
     cmds = [
@@ -123,7 +155,9 @@ def main():
         return 0
 
     watched = {n.lower() for n in USERNAMES}
-    alerted = load_alerted() & watched
+    alerted, early = load_state()
+    alerted &= watched
+    early &= watched
     log(f"Watching {', '.join(USERNAMES)} every {POLL}s for up to {RUN}s")
     if alerted:
         log(f"Already alerted earlier: {', '.join(sorted(alerted))}")
@@ -151,12 +185,27 @@ def main():
             time.sleep(POLL)
             continue
 
+        verified_now = {name.lower(): name for name, v in status.items() if v}
+
+        # Early warning: name blocked as display name, badge not there yet
+        names = {}
+        for n in USERNAMES:
+            if n.lower() in verified_now or n.lower() in early:
+                continue
+            names[n] = name_status(n)
+            time.sleep(0.3)
+
         if first:
             found = {k.lower() for k in status}
             lines = []
             for n in USERNAMES:
                 match = next((k for k in status if k.lower() == n.lower()), None)
-                s = "NOT FOUND, check spelling" if match is None else ("VERIFIED" if status[match] else "not verified")
+                if match is None:
+                    s = "NOT FOUND, check spelling"
+                elif status[match]:
+                    s = "VERIFIED"
+                else:
+                    s = f"not verified, name {names.get(n, 'already flagged')}"
                 lines.append(f"{n}: {s}")
                 log(f"  {n}: {s}")
             missing = [n for n in USERNAMES if n.lower() not in found]
@@ -164,23 +213,27 @@ def main():
             discord("Watcher online, checking every %ss.\n%s%s" % (POLL, "\n".join(lines), note), False)
             first = False
 
-        verified_now = {name.lower(): name for name, v in status.items() if v}
+        changed = False
+        blocked = [n for n, s in names.items() if s == "blocked"]
+        if blocked:
+            spam(f"EARLY WARNING: Roblox blocked the name of {', '.join(blocked)}. "
+                 f"Verified wave likely within ~1 hour!")
+            early |= {n.lower() for n in blocked}
+            changed = True
+
         new = [verified_now[k] for k in verified_now if k not in alerted]
         if new:
-            if not alerted:
-                headline = "ROBLOX VERIFIED WAVE STARTED!"
-            else:
-                headline = "MORE VERIFIED IN THE WAVE!"
+            headline = "ROBLOX VERIFIED WAVE STARTED!" if not alerted else "MORE VERIFIED IN THE WAVE!"
             still = [n for n in USERNAMES if n.lower() not in verified_now]
-            msg = f"@everyone {headline} Newly verified: {', '.join(new)}"
+            msg = f"{headline} Newly verified: {', '.join(new)}"
             if still:
                 msg += f" | Not yet: {', '.join(still)}"
-            log(msg)
-            for i in range(1, PINGS + 1):
-                discord(f"{msg} ({i}/{PINGS})", True)
-                time.sleep(1.2)  # stay under Discord webhook rate limit
+            spam(msg)
             alerted |= {n.lower() for n in new}
-            save_alerted(alerted)
+            changed = True
+
+        if changed:
+            save_state(alerted, early)
             if watched <= alerted:
                 discord("All watched users are verified. Watcher turning off.", False)
                 return 10
